@@ -1,0 +1,144 @@
+# 每次有已授权成员打开日历时，最多每六小时检查一次正式维修看板。
+# 不执行远端页面脚本，不把原始 OA 文本、人员、照片或费用写入日历。
+import threading,calendar as monthlib,urllib.request,urllib.error,ssl
+from om_oa import extract
+OA_DEFAULT=json.loads((ROOT/'oa.json').read_text(encoding='utf8'))
+OA_LOCK=threading.Lock()
+OA_CHECK=0
+def source(s):
+    current=s.get('oa')
+    if current and current['end']>=OA_DEFAULT['end']:return current
+    return OA_DEFAULT
+def pull_oa():
+    try:
+        with tx() as db:etag=load(db).get('oa_etag','')
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*a):return None
+        opener=urllib.request.build_opener(NoRedirect())
+        headers={'User-Agent':'Meddash-Calendar/1','Accept-Encoding':'identity'}
+        if etag:headers['If-None-Match']=etag
+        req=urllib.request.Request('https://meddashview.online/db-fa/latest.html',headers=headers)
+        with opener.open(req,timeout=24) as f:
+            raw=f.read(36000001)
+            need(len(raw)<=36000000)
+            revision=f.headers.get('ETag','')[:120]
+        new=extract(raw.decode('utf-8-sig'))
+        with tx(True) as db:
+            s=load(db);old=source(s)
+            need(new['end']>=old['end'] and new['end']<=date()[:10] and new['from']<=old['from'] and new['total']>=old['total'],'OA 快照校验未通过')
+            if old['version']!=new['version'] or s.get('oa_etag')!=revision:
+                s.update(oa=new,oa_etag=revision)
+                persist(db,s,'calendar','oa',new['version'])
+    except urllib.error.HTTPError as err:
+        if err.code!=304:print('OA 快照暂未更新，HTTP',err.code,flush=True)
+    except Exception as exc:
+        print('OA 快照保留上次有效版本',type(exc).__name__,flush=True)
+def schedule_oa():
+    global OA_CHECK
+    if os.environ.get('OM_DATA') or time.monotonic()<OA_CHECK:return
+    with OA_LOCK:
+        if time.monotonic()<OA_CHECK:return
+        OA_CHECK=time.monotonic()+21600
+        threading.Thread(target=pull_oa,daemon=True).start()
+def report_oa(s,c,start,end,category=''):
+    d=source(s)
+    r=dict(scope=category or '全部工单',cut=d['end'],version=d['version'],count=None,closed=None,to='',pending=True,status='')
+    r['from']=''
+    if category=='不关联':
+        r.update(pending=False,status='专项未关联 OA 分类，仅展示工作日历记录')
+        return r
+    begin=max(start,d['from']);finish=min(end,d['end'])
+    if begin>finish:
+        r['status']='所选日期早于 OA 记录范围' if end<d['from'] else 'OA 待同步 · 已更新至 '+d['end']
+        return r
+    if category and category not in d['labels']:
+        r['status']='该专项尚无可核对的 OA 分类'
+        return r
+    rows=[x for x in d['cities'][c] if begin<=x[0]<=finish and (not category or d['labels'][x[1]]==category)]
+    part=begin>start or finish<end
+    r.update(count=sum(x[2] for x in rows),closed=sum(x[3] for x in rows),to=finish,pending=part)
+    r['from']=begin
+    r['status']=('部分覆盖 · ' if part else '已覆盖 · ')+begin+' 至 '+finish+('，其余日期待同步' if finish<end else '，更早日期无数据' if begin>start else '')
+    return r
+def save_brief(s,k,a):
+    u=account(s,k);c=a['c'];allowed(c in CITIES and (u['role'] in OFFICE or c==u['c']))
+    start=valid_day(a['start']);end=valid_day(a['end'])
+    need(start<=end and start<=date()[:10])
+    kind=a['k'];need(kind in ('月度','周度','专项','自定义'))
+    if kind=='周度':need(dt.date.fromisoformat(start).weekday()==0 and (dt.date.fromisoformat(end)-dt.date.fromisoformat(start)).days==6)
+    if kind=='月度':need(start.endswith('-01') and start[:7]==end[:7] and int(end[-2:])==monthlib.monthrange(int(end[:4]),int(end[5:7]))[1])
+    cat=text(a['category'],40,True)
+    if kind=='专项':need(cat=='不关联' or cat in source(s)['labels'])
+    else:need(not cat)
+    oa=report_oa(s,c,start,end,cat)
+    same(a['oa'],oa)
+    briefs=s.setdefault('briefs',[])
+    bid=ident(a['id']);series=ident(a['series'])
+    need(not find(briefs,bid))
+    versions=[b for b in briefs if b['series']==series]
+    if versions:
+        old=versions[-1]
+        allowed((old['c'],old['k'],old['start'],old['end'],old['category'])==(c,kind,start,end,cat))
+        same(len(versions)+1,a['v'])
+    else:need(bid==series)
+    items=a['rows'];need(type(items) is list and len(items)<=6 and len({x['id'] for x in items})==len(items))
+    need(items or oa['count'] or oa['closed'],'没有可展示的数据')
+    rows=[]
+    for x in items:
+        entry=find(s['logs'],x['id'])
+        if versions:
+            history=find(versions[-1]['rows'],x['id'])
+            if history:entry=history
+        need(entry and (entry.get('c',c)==c) and start<=entry['d']<=end,'工作记录已变化，请重新选择')
+        need(isinstance(x['photos'],list) and len(x['photos'])<=1 and all(pic in entry['photos'] for pic in x['photos']))
+        rows.append(dict(id=entry['id'],title=text(x['title'],54),text=text(x['text'],200),
+                         d=entry['d'],state=entry['state'],type=entry['type'],photos=x['photos']))
+    briefs.append(dict(id=bid,series=series,v=len(versions)+1,c=c,writer=u['code'],visibility='区域内',who=u['name'],time=date(),start=start,end=end,
+                       k=kind,category=cat,title=text(a['title'],54),note=text(a['note'],200,True),rows=rows,oa=oa))
+    return bid
+
+def public_copy(b):
+    # 只提供审核时看到的正文与选图。全国读者无权通过此接口取原日志或区域图片地址。
+    out={key:b[key] for key in ('id','v','c','start','end','title','k','category','note','published')}
+    out['oa']={key:b['oa'][key] for key in ('scope','count','closed','pending','status','cut','from','to')}
+    out['rows']=[]
+    for i,x in enumerate(b['rows']):
+        item={key:x[key] for key in ('d','state','title','text')}
+        item['photos']=[PREFIX+'shared/'+b['id']+'/'+str(i)] if x['photos'] else []
+        out['rows'].append(item)
+    return out
+
+def moderate(s,u,a):
+    briefs=s.get('briefs',[])
+    b=find(briefs,ident(a['id']))
+    need(b,'未找到快报')
+    office=u['role'] in OFFICE
+    allowed(office or (u['c']==b['c'] and (u['role']=='lead' or b.get('writer')==u['code'])))
+    state=b.get('visibility','区域内')
+    same(state,a['before'])
+    same(b.get('round',0),a['round'])
+    action=a['action']
+    family=[x for x in briefs if x['series']==b['series']]
+    if action=='request':
+        need(state in ('区域内','已撤下','已退回'),'此版本已经提交')
+        need(not any(x.get('visibility')=='待审核' for x in family),'已有版本待审核，请先处理或撤回')
+        need(not any(x.get('visibility')=='全国公开' and x['v']>b['v'] for x in family),'已有更新版本公开')
+        b.update(visibility='待审核',requested=date(),round=b.get('round',0)+1,feedback='',reviewer='')
+    elif action=='cancel':
+        need(state=='待审核')
+        b.update(visibility='区域内')
+    else:
+        allowed(office)
+        if action=='unpublish':
+            need(state=='全国公开')
+            b.update(visibility='已撤下')
+        else:
+            need(state=='待审核' and action in ('approve','reject'))
+            if action=='approve':
+                for prev in family:
+                    if prev.get('visibility')=='全国公开':prev.update(visibility='已替代')
+                b.update(visibility='全国公开',published=date())
+            else:
+                b.update(visibility='已退回',feedback=text(a.get('reason',''),500))
+        b.update(reviewer=u['name'],reviewed=date())
+    return b['id']+'/'+b['visibility']

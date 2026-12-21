@@ -1,0 +1,19 @@
+#modal{container:calDialog / inline-size}
+#modal .body>.ph{margin:14px 0 9px}
+#modal .body>.ph h3{margin:0}
+#modal .body>.field:first-child{margin-top:0}
+#modal .body>:last-child{margin-bottom:0}
+#modal #targets+.field{margin-top:18px}
+#modal footer>button{min-width:max-content}
+@container calDialog (max-width:440px){
+ #modal footer:has(>button:nth-child(3)){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ #modal footer>button:nth-child(3):last-child{grid-column:1/-1}
+ #modal footer>button{min-height:41px}
+}
+.inbox{margin-bottom:16px}.writing:after{content:"正在保存，请稍候";position:fixed;z-index:10;top:12px;left:50%;transform:translateX(-50%);border-radius:12px;background:#153948;color:white;padding:8px 14px}
+fieldset{border:0;padding:0;margin:0;min-width:0}fieldset:disabled textarea{background:#f6f8f9}
+.phoneBtn{font-size:13px;color:var(--teal);border-color:#b9dadd;padding:7px 11px}
+@media(max-width:850px){.phoneBtn,.simbar{display:none}}
+@media(min-width:851px){body:has(#app.phone){background:#e4edf1}.phone .split,.phone .gridSide,.phone .overview{grid-template-columns:minmax(0,1fr)}.phone .crumb{display:none}.phone{width:396px;margin:0 auto;min-height:100dvh;box-shadow:0 0 40px #16334821;background:var(--bg)}.phone .mobilebar{width:396px;margin:auto}.phone .phoneBtn{display:none}.phone .simbar{position:fixed;top:22px;left:calc(50% - 375px)}body:has(.phone) dialog:not(#light){width:396px;max-width:396px;margin:auto auto 0}}
+@media(min-width:1131px) and (max-width:1210px){.overview{grid-template-columns:minmax(0,1fr) 300px}.progress .track{width:48px}.regions{padding:14px}}
+@media(max-width:360px){.switch button{padding:6px 7px}.identity{padding:0}.hero .sky{opacity:.2}.context select{max-width:36%}.toolbar select{max-width:100%}.ph select{max-width:120px}.quick button{font-size:12px}.quick svg{width:15px}}
