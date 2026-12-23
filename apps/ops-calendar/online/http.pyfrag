@@ -1,0 +1,124 @@
+def auth(code):
+    grant=g.api(g.API+'oauth2/userAccessToken',dict(clientId=g.CLIENT,clientSecret=g.SECRET,code=code,grantType='authorization_code'))
+    need(grant.get('corpId')==g.CORP,'请使用本企业账号登录',403)
+    info=g.api(g.API+'contact/users/me',token=grant['accessToken'])
+    uid=info.get('unionId');need(uid,'无法获取企业成员信息',403)
+    tok=g.api(g.API+'oauth2/accessToken',dict(appKey=g.CLIENT,appSecret=g.SECRET))['accessToken']
+    chk=g.api('https://oapi.dingtalk.com/topapi/user/getbyunionid?'+urlencode({'access_token':tok}),{'unionid':uid})
+    user=chk.get('result') or {}
+    need(chk.get('errcode')==0 and str(user.get('contact_type'))=='0' and user.get('userid'),'仅限企业内部成员',403)
+    key=digest('meddash-om-v1:'+str(user['userid']))
+    return key,str(info.get('nick') or '企业成员')[:32],str(user['userid'])
+
+def respond_app(env,start,path,q):
+    method=env['REQUEST_METHOD']
+    def res(code,body='',mime='application/json; charset=utf-8',extra=()):
+        if not isinstance(body,bytes):body=encode(body).encode()
+        start(str(code)+' '+{200:'OK',303:'See Other',400:'Bad Request',401:'Unauthorized',403:'Forbidden',404:'Not Found',409:'Conflict',413:'Too Large',500:'Error',502:'Bad Gateway',503:'Unavailable'}[code],
+              [('Content-Type',mime),('Cache-Control','private, no-store'),('X-Content-Type-Options','nosniff'),('Referrer-Policy','no-referrer'),
+               ('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; connect-src 'self'"),
+               ('Cross-Origin-Resource-Policy','same-origin'),('Content-Length',str(len(body)))]+list(extra))
+        return [b'' if method=='HEAD' else body]
+    def go(url,extras=()):return res(303,b'',extra=[('Location',url),*extras])
+    try:
+        jar=SimpleCookie();jar.load(env.get('HTTP_COOKIE',''))
+        get=lambda name:jar[name].value if name in jar else ''
+        now=int(time.time())
+        if method=='POST':
+            allowed(env.get('HTTP_ORIGIN')==SITE and env.get('HTTP_X_OM')=='1' and env.get('CONTENT_TYPE','').split(';')[0]=='application/json')
+        else:allowed(method in ('GET','HEAD'))
+        if path=='/calendar':return go(PREFIX)
+        route=path[len(PREFIX):]
+        if route=='health':
+            with tx() as db:db.execute('SELECT 1 FROM state').fetchone()
+            return res(200,{'app':'om-1','auth':bool(g.SECRET)})
+        if route=='login' and method=='GET':
+            need(g.SECRET,'尚未配置登录',503)
+            state='om-'+secrets.token_urlsafe(32)
+            with tx(True) as db:
+                db.execute('DELETE FROM sessions WHERE expires<=?',(now,))
+                db.execute('INSERT INTO sessions VALUES(?,?,?)',(digest(state),'login',now+300))
+            url='https://login.dingtalk.com/oauth2/auth?'+urlencode(dict(client_id=g.CLIENT,corpId=g.CORP,redirect_uri=SITE+'/auth/callback',response_type='code',scope='openid corpid',state=state,prompt='consent'),quote_via=quote)
+            return go(url,[g.cookie(STATE,state,300)])
+        if path=='/auth/callback' and method=='GET':
+            nonce=q.get('state',[''])[0];code=(q.get('authCode') or q.get('code') or [''])[0]
+            allowed(code and nonce.startswith('om-') and hmac.compare_digest(nonce,get(STATE)))
+            with tx(True) as db:
+                allowed(db.execute('DELETE FROM sessions WHERE id=? AND who=? AND expires>?',(digest(nonce),'login',now)).rowcount==1)
+            try:k,nick,userid=auth(code)
+            except Fail:raise
+            except Exception:raise Fail(502,'钉钉返回异常，请稍后重试')
+            sid=secrets.token_urlsafe(32)
+            with tx(True) as db:
+                s=load(db)
+                first=add_identity(s,k,nick,userid)
+                s['users'][k]['loginAt']=date()
+                persist(db,s,k,'register' if first else 'login')
+                db.execute('DELETE FROM sessions WHERE id=?',(digest(get(SID)),))
+                db.execute('INSERT INTO sessions VALUES(?,?,?)',(digest(sid),k,now+8*3600))
+            return go(PREFIX,[g.cookie(STATE,'',0),g.cookie(SID,sid,8*3600)])
+        if route=='logout' and method=='POST':
+            with tx(True) as db:db.execute('DELETE FROM sessions WHERE id=?',(digest(get(SID)),))
+            return res(200,{},extra=[g.cookie(SID,'',0)])
+        if route=='boot.js':return res(200,(ROOT/'boot.js').read_bytes(),'text/javascript; charset=utf-8')
+        if route=='' and method in ('GET','HEAD'):return res(200,(ROOT/'om.html').read_bytes(),'text/html; charset=utf-8')
+        def current(db):
+            row=db.execute("SELECT who FROM sessions WHERE id=? AND expires>? AND who<>'login'",(digest(get(SID)),now)).fetchone()
+            need(row,'请先完成钉钉登录',401)
+            return row[0]
+        if route=='sync' and method=='POST':
+            with tx() as db:current(db)
+            n=int(env.get('CONTENT_LENGTH') or 0)
+            need(0<n<=21000000,'图片过大，请减少照片数量',413)
+            req=json.loads(env['wsgi.input'].read(n))
+            with tx(True) as db:
+                k=current(db);s=load(db);u=account(s,k)
+                allowed(u['code']==req['actor'])
+                rid=k+':'+ident(req['request'])
+                if not db.execute('SELECT 1 FROM requests WHERE id=?',(rid,)).fetchone():
+                    ref=change(s,k,req)
+                    persist(db,s,k,req['op'],ref)
+                    db.execute('INSERT INTO requests VALUES(?,?,?)',(rid,k,now))
+                out=scoped(s,k)
+            return res(200,out)
+        need(method in ('GET','HEAD'),'不支持的请求',400)
+        with tx() as db:
+            k=current(db);s=load(db);u=account(s,k)
+        if route=='state':
+            if u['role'] in READERS:schedule_oa()
+            if q.get('since',[''])[0]==str(s['rev']) and q.get('actor',[''])[0]==u['code']:return res(200,dict(same=True))
+            return res(200,scoped(s,k))
+        allowed(u['role'] in READERS)
+        if route=='app.js':return res(200,(ROOT/'om.js').read_bytes(),'text/javascript; charset=utf-8')
+        share=re.fullmatch(r'shared/([0-9-]{1,48})/([0-5])',route)
+        if share:
+            b=find(s.get('briefs',[]),share[1]);index=int(share[2])
+            allowed(b and b.get('visibility')=='全国公开' and index<len(b['rows']) and b['rows'][index]['photos'])
+            src=DATA/'images'/b['rows'][index]['photos'][0].split('/')[-1]
+            need(src.is_file() and not src.is_symlink(),'照片未找到',404)
+            return res(200,src.read_bytes(),'image/jpeg')
+        match=re.fullmatch('img/([a-f0-9]{12})/([a-f0-9]{64})',route)
+        if match:
+            allowed(u['role'] in OFFICE or match[1]==u['c'].encode().hex())
+            if u['role']=='manager':
+                docs=[b for b in s['reports'] if b['state'] in ('已提交','已通过')]+[b for b in s.get('briefs',[]) if b.get('visibility') not in ('已退回','已撤下')]
+                allowed(any(PREFIX+route in x['photos'] for b in docs if b['c']==u['c'] for x in b['rows']))
+            src=DATA/'images'/match[2]
+            need(src.is_file() and not src.is_symlink() and (any(PREFIX+route in x['photos'] for x in s['logs'] if x['c'].encode().hex()==match[1]) or any(PREFIX+route in x['photos'] for b in s['reports']+s.get('briefs',[]) if b['c'].encode().hex()==match[1] for x in b['rows'])),'照片未找到',404)
+            return res(200,src.read_bytes(),'image/jpeg')
+        return res(404,'未找到')
+    except Fail as e:
+        if path=='/auth/callback':return res(e.code,'<!doctype html><meta charset=utf-8><p>'.encode()+e.msg.encode()+b'</p><a href="/calendar/">&#36820;&#22238;&#24037;&#20316;&#26085;&#21382;</a>','text/html; charset=utf-8')
+        return res(e.code,{'error':e.msg})
+    except (ValueError,KeyError,TypeError,AttributeError,IndexError):
+        return res(400,{'error':'数据格式不正确，请检查输入后再保存。'})
+    except Exception:
+        return res(500,{'error':'服务器暂时无法处理，数据未确认。'})
+
+def app(env,start):
+    path=env['PATH_INFO']
+    q=parse_qs(env.get('QUERY_STRING',''))
+    if path=='/calendar' or path.startswith(PREFIX) or (path=='/auth/callback' and q.get('state',[''])[0].startswith('om-')):
+        return respond_app(env,start,path,q)
+    return g.app(env,start)
+setup()
